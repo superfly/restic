@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/restic/restic/internal/data"
@@ -59,6 +61,7 @@ type SnapshotOptions struct {
 	last    bool // Deprecated in favour of Latest.
 	Latest  int
 	GroupBy data.SnapshotGroupByOptions
+	Usage   bool
 }
 
 func (opts *SnapshotOptions) AddFlags(f *pflag.FlagSet) {
@@ -72,6 +75,7 @@ func (opts *SnapshotOptions) AddFlags(f *pflag.FlagSet) {
 	}
 	f.IntVar(&opts.Latest, "latest", 0, "only show the last `n` snapshots for each host and path")
 	f.VarP(&opts.GroupBy, "group-by", "g", "`group` snapshots by host, paths and/or tags, separated by comma")
+	f.BoolVar(&opts.Usage, "usage", false, "show storage usage per snapshot. Deduplicated data is attributed to the oldest snapshot that includes it")
 }
 
 func (opts *SnapshotOptions) Finalize() error {
@@ -122,6 +126,22 @@ func runSnapshots(ctx context.Context, opts SnapshotOptions, gopts global.Option
 		snapshotGroups[k] = list
 	}
 
+	var usage map[restic.ID]uint64
+	if opts.Usage {
+		if err := repo.LoadIndex(ctx, printer); err != nil {
+			return err
+		}
+
+		printer.P("calculating usage for %d snapshots", len(snapshots))
+		bar := printer.NewCounter("snapshots")
+		bar.SetMax(uint64(len(snapshots)))
+		usage, err = calculateSnapshotsUsage(ctx, repo, snapshots, bar)
+		bar.Done()
+		if err != nil {
+			return fmt.Errorf("calculating snapshot usage: %w", err)
+		}
+	}
+
 	if gopts.JSON {
 		err := printSnapshotGroupJSON(gopts.Term.OutputWriter(), snapshotGroups, grouped)
 		if err != nil {
@@ -141,7 +161,7 @@ func runSnapshots(ctx context.Context, opts SnapshotOptions, gopts global.Option
 				return err
 			}
 		}
-		err := PrintSnapshots(gopts.Term.OutputWriter(), list, nil, opts.Compact)
+		err := PrintSnapshots(gopts.Term.OutputWriter(), list, nil, usage, opts.Compact)
 		if err != nil {
 			return err
 		}
@@ -199,8 +219,73 @@ func filterLatestSnapshotsInGroup(list data.Snapshots, limit int) data.Snapshots
 	return list[:min(limit, len(list))]
 }
 
+// calculateSnapshotsUsage calculates storage usage for snapshots.
+// The oldest snapshot that references a blob is attributed the blob's size.
+func calculateSnapshotsUsage(ctx context.Context, repo restic.Repository, snapshots data.Snapshots, p restic.Counter) (map[restic.ID]uint64, error) {
+	sortedSnapshots := slices.Clone(snapshots)
+	sort.SliceStable(sortedSnapshots, func(i, j int) bool {
+		return sortedSnapshots[i].Time.Before(sortedSnapshots[j].Time)
+	})
+
+	usage := make(map[restic.ID]uint64)
+	seenBlobs := restic.NewBlobSet()
+	recordBlobUsage := func(snID restic.ID, bh restic.BlobHandle) bool {
+		if seenBlobs.Has(bh) {
+			return true
+		}
+		seenBlobs.Insert(bh)
+
+		if pbs := repo.LookupBlob(bh); len(pbs) > 0 {
+			// Length is the compressed and encrypted size of the blob
+			usage[snID] += uint64(pbs[0].CiphertextLength())
+		}
+
+		return false
+	}
+
+	for _, sn := range sortedSnapshots {
+		snID := *sn.ID()
+		// locking is necessary because StreamTrees calls the process
+		// function from several goroutines
+		var lock sync.Mutex
+
+		err := data.StreamTrees(ctx, repo, restic.IDs{*sn.Tree}, restic.NoopCounter, func(treeID restic.ID) bool {
+			lock.Lock()
+			defer lock.Unlock()
+			return recordBlobUsage(snID, restic.BlobHandle{ID: treeID, Type: restic.TreeBlob})
+		}, func(_ restic.ID, err error, nodes data.TreeNodeIterator) error {
+			if err != nil {
+				return err
+			}
+
+			for item := range nodes {
+				if item.Error != nil {
+					return item.Error
+				}
+				if item.Node.Type != data.NodeTypeFile {
+					continue
+				}
+
+				lock.Lock()
+				for _, blob := range item.Node.Content {
+					recordBlobUsage(snID, restic.BlobHandle{ID: blob, Type: restic.DataBlob})
+				}
+				lock.Unlock()
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		p.Add(1)
+	}
+
+	return usage, nil
+}
+
 // PrintSnapshots prints a text table of the snapshots in list to stdout.
-func PrintSnapshots(stdout io.Writer, list data.Snapshots, reasons []data.KeepReason, compact bool) error {
+func PrintSnapshots(stdout io.Writer, list data.Snapshots, reasons []data.KeepReason, usage map[restic.ID]uint64, compact bool) error {
 	// keep the reasons a snasphot is being kept in a map, so that it doesn't
 	// get lost when the list of snapshots is sorted
 	keepReasons := make(map[restic.ID]data.KeepReason, len(reasons))
@@ -215,6 +300,9 @@ func PrintSnapshots(stdout io.Writer, list data.Snapshots, reasons []data.KeepRe
 	for _, sn := range list {
 		hasSize = hasSize || (sn.Summary != nil)
 	}
+
+	// check if we have usage data
+	hasUsage := usage != nil
 
 	// always sort the snapshots so that the newer ones are listed last
 	sort.SliceStable(list, func(i, j int) bool {
@@ -244,6 +332,9 @@ func PrintSnapshots(stdout io.Writer, list data.Snapshots, reasons []data.KeepRe
 		if hasSize {
 			tab.AddColumn("Size", `{{ .Size }}`)
 		}
+		if hasUsage {
+			tab.AddColumn("Usage", `{{ .Usage }}`)
+		}
 	} else {
 		tab.AddColumn("ID", "{{ .ID }}")
 		tab.AddColumn("Time", "{{ .Timestamp }}")
@@ -256,6 +347,9 @@ func PrintSnapshots(stdout io.Writer, list data.Snapshots, reasons []data.KeepRe
 		if hasSize {
 			tab.AddColumn("Size", `{{ .Size }}`)
 		}
+		if hasUsage {
+			tab.AddColumn("Usage", `{{ .Usage }}`)
+		}
 	}
 
 	type snapshot struct {
@@ -266,6 +360,7 @@ func PrintSnapshots(stdout io.Writer, list data.Snapshots, reasons []data.KeepRe
 		Reasons   []string
 		Paths     []string
 		Size      string
+		Usage     string
 	}
 
 	var multiline bool
@@ -289,6 +384,10 @@ func PrintSnapshots(stdout io.Writer, list data.Snapshots, reasons []data.KeepRe
 
 		if sn.Summary != nil {
 			data.Size = ui.FormatBytes(sn.Summary.TotalBytesProcessed)
+		}
+
+		if hasUsage {
+			data.Usage = ui.FormatBytes(usage[*sn.ID()])
 		}
 
 		tab.AddRow(data)

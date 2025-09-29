@@ -283,7 +283,7 @@ func runForget(ctx context.Context, opts ForgetOptions, pruneOptions PruneOption
 			}
 			if len(keep) != 0 && !gopts.Quiet && !gopts.JSON {
 				printer.P("keep %d snapshots:\n", len(keep))
-				if err := PrintSnapshots(gopts.Term.OutputWriter(), keep, reasons, opts.Compact); err != nil {
+				if err := PrintSnapshots(gopts.Term.OutputWriter(), keep, reasons, nil, opts.Compact); err != nil {
 					return err
 				}
 				printer.P("\n")
@@ -292,7 +292,7 @@ func runForget(ctx context.Context, opts ForgetOptions, pruneOptions PruneOption
 
 			if len(remove) != 0 && !gopts.Quiet && !gopts.JSON {
 				printer.P("remove %d snapshots:\n", len(remove))
-				if err := PrintSnapshots(gopts.Term.OutputWriter(), remove, nil, opts.Compact); err != nil {
+				if err := PrintSnapshots(gopts.Term.OutputWriter(), remove, nil, nil, opts.Compact); err != nil {
 					return err
 				}
 				printer.P("\n")
