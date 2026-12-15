@@ -9,7 +9,7 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-GO_IMAGE=golang:1.24
+GO_IMAGE=golang:1.26
 
 rm -rf bundle bundle.tar.gz
 mkdir -p bundle/bin
